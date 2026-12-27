@@ -5,7 +5,7 @@
 (function () {
   "use strict";
 
-  const APP_VERSION = "v1.1.0";
+  const APP_VERSION = "v1.1.1";
   const SECRET = "ColinCleanTV2026";
   const CONFIG_API = "https://energy.colinyao.fun/api/tv-config";
   const DEFAULT_QUOTA_MINUTES = 30;
@@ -44,9 +44,9 @@
     localStorage.setItem("colin_sgs_extra_seconds", String(current + sec));
   }
 
-  // 3. 配额获取
+  // 3. 配额获取 (is_locked 与 CleanYourTV 对齐：true=受控拦截，false=无限制放行)
   let quotaMinutes = DEFAULT_QUOTA_MINUTES;
-  let isForceLocked = false;
+  let isControlEnabled = true;
 
   async function syncCloudConfig() {
     try {
@@ -56,17 +56,18 @@
         const cfg = list.find((item) => item.package_name === "com.colin.sanguosha");
         if (cfg) {
           quotaMinutes = cfg.daily_quota_minutes ?? DEFAULT_QUOTA_MINUTES;
-          isForceLocked = !!cfg.is_locked;
+          isControlEnabled = cfg.is_locked !== false;
           localStorage.setItem("colin_sgs_cloud_quota", String(quotaMinutes));
-          localStorage.setItem("colin_sgs_cloud_locked", isForceLocked ? "1" : "0");
+          localStorage.setItem("colin_sgs_cloud_locked", isControlEnabled ? "1" : "0");
           return;
         }
       }
     } catch (_) {}
     // 降级使用本地存储或保底
     const localQ = localStorage.getItem("colin_sgs_cloud_quota");
-    if (localQ) quotaMinutes = parseInt(localQ, 10);
-    isForceLocked = localStorage.getItem("colin_sgs_cloud_locked") === "1";
+    if (localQ !== null) quotaMinutes = parseInt(localQ, 10);
+    const localL = localStorage.getItem("colin_sgs_cloud_locked");
+    if (localL !== null) isControlEnabled = localL === "1";
   }
 
   // 4. SHA-256 挑战放行算法 (与 CleanYourTV / tv-helper.html 100% 对齐)
@@ -231,7 +232,8 @@
     badge.onclick = () => {
       const usedMin = Math.floor(getTodayUsageSeconds() / 60);
       const totalMin = quotaMinutes + Math.floor(getExtraSeconds() / 60);
-      alert(`⚔️ Colin 的三国杀\n\n版本：${APP_VERSION}\n今日已战：${usedMin} 分钟\n今日限额：${isForceLocked ? "已由家长锁定" : totalMin + " 分钟"}`);
+      const limitLabel = isControlEnabled ? `${totalMin} 分钟` : "无限制放行";
+      alert(`⚔️ Colin 的三国杀\n\n版本：${APP_VERSION}\n今日已战：${usedMin} 分钟\n今日限额：${limitLabel}`);
     };
     document.body.appendChild(badge);
 
@@ -304,13 +306,23 @@
   }
 
   // 7. 心跳监控与时间判定
+  function isLockVisible() {
+    const mask = document.getElementById("colin-lock-mask");
+    return Boolean(mask && mask.style.display === "flex");
+  }
+
   function checkLimit() {
+    const isShowing = isLockVisible();
+
+    if (!isControlEnabled) {
+      if (isShowing) hideLock();
+      return;
+    }
+
     const used = getTodayUsageSeconds();
     const allowed = quotaMinutes * 60 + getExtraSeconds();
-    const mask = document.getElementById("colin-lock-mask");
-    const isShowing = mask && mask.style.display === "flex";
 
-    if (isForceLocked || used >= allowed) {
+    if (used >= allowed) {
       if (!isShowing) showLock();
     } else {
       if (isShowing) hideLock();
@@ -319,15 +331,18 @@
 
   function startHeartbeat() {
     setInterval(() => {
-      // 只有当前页面在前台可见时才计入使用时间
-      if (!document.hidden) {
+      // 仅在页面可见且未锁屏时计入使用时间，避免锁屏待机消耗续时额度
+      if (!document.hidden && !isLockVisible()) {
         addUsageSecond();
-        checkLimit();
       }
+      checkLimit();
     }, 1000);
 
-    // 每 2 分钟尝试从能量晶石同步一次云端配置
-    setInterval(syncCloudConfig, 120000);
+    // 每 2 分钟尝试从能量晶石同步一次云端配置并立即应用
+    setInterval(async () => {
+      await syncCloudConfig();
+      checkLimit();
+    }, 120000);
   }
 
   // 8. 启动
