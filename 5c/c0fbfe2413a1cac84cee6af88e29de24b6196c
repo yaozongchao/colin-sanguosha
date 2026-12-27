@@ -1,0 +1,14 @@
+guard.js
+  h_710b3f73d0a3ea 3,8,11-14,16,18,20-21,24-25,32-33,35-38,49,58-69,72-149,153,156-162,178-243,406-417,419-420,430,462-476,497-502,525-526,535,538-540,545-550,553,556-564,570,572
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "5cc0fbfe2413a1cac84cee6af88e29de24b6196c",
+  "prompts": {},
+  "humans": {
+    "h_710b3f73d0a3ea": {
+      "author": "yaozongchao1 <yaozongchao1@jd.com>"
+    }
+  }
+}
