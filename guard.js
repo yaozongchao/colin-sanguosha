@@ -1,31 +1,41 @@
 /**
  * Colin 三国杀 - 家长守卫与版本控制 (Parental Guard & Version Banner)
- * 继承 CleanYourTV / 能量晶石 离线 SHA-256 挑战-应答放行机制
+ * 继承 CleanYourTV / 能量晶石 离线 SHA-256 挑战-应答放行机制，并接入跨端每日共享额度池
  */
 (function () {
   "use strict";
 
-  const APP_VERSION = "v1.1.1";
+  const APP_VERSION = "v1.2.0";
   const SECRET = "ColinCleanTV2026";
   const CONFIG_API = "https://energy.colinyao.fun/api/tv-config";
+  const POOL_API = "https://energy.colinyao.fun/api/quota-pool";
+  const SHARED_POOL_PKG = "__shared_pool__";
+  const SOURCE_KEY = "web:com.colin.sanguosha";
+  const APP_DISPLAY_NAME = "三国杀 PWA";
   const DEFAULT_QUOTA_MINUTES = 30;
+  const DEFAULT_POOL_MINUTES = 60;
 
-  // 1. 获取今天日期 YYYY-MM-DD
+  // 1. 获取北京时间自然日 YYYY-MM-DD（与云端账本严格一致）
   function getTodayKey() {
-    const d = new Date();
-    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+    const d = new Date(Date.now() + 8 * 3600 * 1000);
+    return d.toISOString().slice(0, 10);
   }
 
-  // 2. 本地时长状态读取与存储
-  function getTodayUsageSeconds() {
+  // 2. 本地时长状态读取与存储（兼做断网兜底与未上报缓冲）
+  function ensureTodayStorage() {
     const today = getTodayKey();
     const storedDate = localStorage.getItem("colin_sgs_usage_date");
     if (storedDate !== today) {
       localStorage.setItem("colin_sgs_usage_date", today);
       localStorage.setItem("colin_sgs_usage_seconds", "0");
       localStorage.setItem("colin_sgs_extra_seconds", "0");
-      return 0;
+      localStorage.setItem("colin_sgs_pending_delta", "0");
+      localStorage.removeItem("colin_sgs_pool_cache");
     }
+  }
+
+  function getTodayUsageSeconds() {
+    ensureTodayStorage();
     return parseInt(localStorage.getItem("colin_sgs_usage_seconds") || "0", 10);
   }
 
@@ -36,6 +46,7 @@
   }
 
   function getExtraSeconds() {
+    ensureTodayStorage();
     return parseInt(localStorage.getItem("colin_sgs_extra_seconds") || "0", 10);
   }
 
@@ -44,15 +55,111 @@
     localStorage.setItem("colin_sgs_extra_seconds", String(current + sec));
   }
 
-  // 3. 配额获取 (is_locked 与 CleanYourTV 对齐：true=受控拦截，false=无限制放行)
+  function getPendingDelta() {
+    ensureTodayStorage();
+    return Math.max(0, parseInt(localStorage.getItem("colin_sgs_pending_delta") || "0", 10));
+  }
+
+  function setPendingDelta(sec) {
+    ensureTodayStorage();
+    localStorage.setItem("colin_sgs_pending_delta", String(Math.max(0, Math.floor(sec))));
+  }
+
+  // 3. 配额与共享池状态
+  // is_locked 语义与 CleanYourTV 对齐：true=受控拦截，false=无限制放行
   let quotaMinutes = DEFAULT_QUOTA_MINUTES;
   let isControlEnabled = true;
+  let poolEnabled = true;
+  let poolQuotaMinutes = DEFAULT_POOL_MINUTES;
+
+  // 云端共享池快照（断网时降级使用本地缓存）
+  let poolSnapshot = {
+    synced: false,
+    totalUsedSeconds: 0,
+    totalExtraSeconds: 0,
+    totalAllowedSeconds: DEFAULT_POOL_MINUTES * 60,
+    remainingSeconds: DEFAULT_POOL_MINUTES * 60
+  };
+  let isSyncingPool = false;
+
+  function loadPoolCache() {
+    ensureTodayStorage();
+    try {
+      const raw = localStorage.getItem("colin_sgs_pool_cache");
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.date === getTodayKey()) {
+          poolSnapshot = {
+            synced: true,
+            totalUsedSeconds: parsed.totalUsedSeconds || 0,
+            totalExtraSeconds: parsed.totalExtraSeconds || 0,
+            totalAllowedSeconds: parsed.totalAllowedSeconds ?? poolQuotaMinutes * 60,
+            remainingSeconds: parsed.remainingSeconds ?? poolQuotaMinutes * 60
+          };
+        }
+      }
+    } catch (_) {}
+  }
+
+  function savePoolCache() {
+    ensureTodayStorage();
+    try {
+      localStorage.setItem(
+        "colin_sgs_pool_cache",
+        JSON.stringify({
+          date: getTodayKey(),
+          ...poolSnapshot
+        })
+      );
+    } catch (_) {}
+  }
+
+  function applyPoolState(data) {
+    if (!data || typeof data.remaining_seconds !== "number") return;
+    if (typeof data.pool_enabled === "boolean") poolEnabled = data.pool_enabled;
+    if (typeof data.pool_quota_minutes === "number") poolQuotaMinutes = data.pool_quota_minutes;
+    poolSnapshot = {
+      synced: !data.degraded,
+      totalUsedSeconds: data.total_used_seconds || 0,
+      totalExtraSeconds: data.total_extra_seconds || 0,
+      totalAllowedSeconds: data.total_allowed_seconds ?? poolQuotaMinutes * 60,
+      remainingSeconds: Math.max(0, data.remaining_seconds)
+    };
+    savePoolCache();
+  }
+
+  function isUsingSharedPool() {
+    return isControlEnabled && poolEnabled && quotaMinutes > 0;
+  }
+
+  function getEffectiveRemainingSeconds() {
+    if (!isControlEnabled) return Number.POSITIVE_INFINITY;
+    if (isUsingSharedPool()) {
+      const pending = getPendingDelta();
+      if (poolSnapshot.synced) {
+        return Math.max(0, poolSnapshot.remainingSeconds - pending);
+      }
+      // 尚未成功联网同步过共享池，按本地已用 + 总池基线兜底
+      const fallbackAllowed = poolQuotaMinutes * 60 + getExtraSeconds();
+      return Math.max(0, fallbackAllowed - getTodayUsageSeconds());
+    }
+    // 纯审批 (quotaMinutes === 0) 或独立配额模式
+    const allowed = quotaMinutes * 60 + getExtraSeconds();
+    return Math.max(0, allowed - getTodayUsageSeconds());
+  }
 
   async function syncCloudConfig() {
     try {
-      const resp = await fetch(CONFIG_API, { signal: AbortSignal.timeout(3000) });
+      const resp = await fetch(`${CONFIG_API}?t=${Date.now()}`, { signal: AbortSignal.timeout(3500) });
       if (resp.ok) {
         const list = await resp.json();
+        const sharedCfg = list.find((item) => item.package_name === SHARED_POOL_PKG);
+        if (sharedCfg) {
+          poolEnabled = sharedCfg.is_locked !== false;
+          poolQuotaMinutes = sharedCfg.daily_quota_minutes ?? DEFAULT_POOL_MINUTES;
+          localStorage.setItem("colin_sgs_pool_enabled", poolEnabled ? "1" : "0");
+          localStorage.setItem("colin_sgs_pool_quota", String(poolQuotaMinutes));
+        }
         const cfg = list.find((item) => item.package_name === "com.colin.sanguosha");
         if (cfg) {
           quotaMinutes = cfg.daily_quota_minutes ?? DEFAULT_QUOTA_MINUTES;
@@ -68,6 +175,72 @@
     if (localQ !== null) quotaMinutes = parseInt(localQ, 10);
     const localL = localStorage.getItem("colin_sgs_cloud_locked");
     if (localL !== null) isControlEnabled = localL === "1";
+    const localPE = localStorage.getItem("colin_sgs_pool_enabled");
+    if (localPE !== null) poolEnabled = localPE === "1";
+    const localPQ = localStorage.getItem("colin_sgs_pool_quota");
+    if (localPQ !== null) poolQuotaMinutes = parseInt(localPQ, 10);
+  }
+
+  async function syncSharedPool(extraToReport = 0) {
+    if (!isUsingSharedPool() && extraToReport <= 0) return;
+    if (isSyncingPool && extraToReport <= 0) return;
+
+    const deltaToSend = isUsingSharedPool() ? getPendingDelta() : 0;
+    isSyncingPool = true;
+    try {
+      let resp;
+      if (deltaToSend > 0 || extraToReport > 0) {
+        resp = await fetch(POOL_API, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source_key: SOURCE_KEY,
+            app_name: APP_DISPLAY_NAME,
+            delta_seconds: deltaToSend,
+            extra_seconds: extraToReport
+          }),
+          signal: AbortSignal.timeout(4000)
+        });
+      } else {
+        resp = await fetch(`${POOL_API}?t=${Date.now()}`, {
+          signal: AbortSignal.timeout(4000)
+        });
+      }
+
+      if (resp && resp.ok) {
+        const data = await resp.json();
+        if (deltaToSend > 0) {
+          setPendingDelta(Math.max(0, getPendingDelta() - deltaToSend));
+        }
+        applyPoolState(data);
+        checkLimit();
+      }
+    } catch (_) {
+      // 断网保留 pendingDelta，下次自动补报
+    } finally {
+      isSyncingPool = false;
+    }
+  }
+
+  // 页面切后台或关闭时尽量用 keepalive 推送尾段耗时
+  function flushOnBackground() {
+    if (!isUsingSharedPool()) return;
+    const delta = getPendingDelta();
+    if (delta <= 0) return;
+    try {
+      fetch(POOL_API, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          source_key: SOURCE_KEY,
+          app_name: APP_DISPLAY_NAME,
+          delta_seconds: delta
+        }),
+        keepalive: true
+      }).then((resp) => {
+        if (resp.ok) setPendingDelta(Math.max(0, getPendingDelta() - delta));
+      }).catch(() => {});
+    } catch (_) {}
   }
 
   // 4. SHA-256 挑战放行算法 (与 CleanYourTV / tv-helper.html 100% 对齐)
@@ -230,10 +403,21 @@
     badge.innerHTML = `🛡️ ${APP_VERSION}`;
     badge.title = "点击查看今日军务时长";
     badge.onclick = () => {
-      const usedMin = Math.floor(getTodayUsageSeconds() / 60);
+      const localMin = Math.floor(getTodayUsageSeconds() / 60);
+      if (!isControlEnabled) {
+        alert(`⚔️ Colin 的三国杀\n\n版本：${APP_VERSION}\n模式：无限制放行\n本机已战：${localMin} 分钟`);
+        return;
+      }
+      if (isUsingSharedPool()) {
+        const remMin = Math.ceil(getEffectiveRemainingSeconds() / 60);
+        const totalMin = Math.floor((poolSnapshot.synced ? poolSnapshot.totalAllowedSeconds : poolQuotaMinutes * 60 + getExtraSeconds()) / 60);
+        const familyUsedMin = Math.floor(((poolSnapshot.synced ? poolSnapshot.totalUsedSeconds : getTodayUsageSeconds()) + getPendingDelta()) / 60);
+        alert(`⚔️ Colin 的三国杀\n\n版本：${APP_VERSION}\n模式：家庭共享总池\n全家庭已用：${familyUsedMin} / ${totalMin} 分钟\n今日剩余：${remMin} 分钟\n本机已战：${localMin} 分钟`);
+        return;
+      }
       const totalMin = quotaMinutes + Math.floor(getExtraSeconds() / 60);
-      const limitLabel = isControlEnabled ? `${totalMin} 分钟` : "无限制放行";
-      alert(`⚔️ Colin 的三国杀\n\n版本：${APP_VERSION}\n今日已战：${usedMin} 分钟\n今日限额：${limitLabel}`);
+      const modeName = quotaMinutes === 0 ? "纯审批管控" : "独立配额管控";
+      alert(`⚔️ Colin 的三国杀\n\n版本：${APP_VERSION}\n模式：${modeName}\n今日已战：${localMin} 分钟\n今日限额：${totalMin} 分钟`);
     };
     document.body.appendChild(badge);
 
@@ -243,7 +427,7 @@
     mask.innerHTML = `
       <div id="colin-lock-card">
         <div class="colin-lock-title">🏯 今日军务已毕</div>
-        <div class="colin-lock-sub">主公鞍马劳顿，请注意休息护眼！</div>
+        <div class="colin-lock-sub" id="colin-lock-sub-text">主公鞍马劳顿，请注意休息护眼！</div>
         
         <div class="colin-challenge-box">
           <div class="colin-challenge-label">向爸爸报出挑战码以获得放行：</div>
@@ -275,8 +459,21 @@
       }
       const verified = await verifyPasscode(currentChallenge, code);
       if (verified) {
-        addExtraSeconds(Math.floor(verified.minutes * 60));
-        alert(`🎉 放行成功！已增加时长：${verified.label}，主公请继续出战！`);
+        const addedSec = Math.floor(verified.minutes * 60);
+        if (isUsingSharedPool()) {
+          // 选项 1：共享池放行码直接加给全家庭共享总池并同步云端
+          poolSnapshot.totalExtraSeconds += addedSec;
+          poolSnapshot.totalAllowedSeconds += addedSec;
+          poolSnapshot.remainingSeconds += addedSec;
+          savePoolCache();
+          addExtraSeconds(addedSec);
+          syncSharedPool(addedSec);
+          alert(`🎉 放行成功！家庭共享总池已增加：${verified.label}，主公请继续出战！`);
+        } else {
+          // 纯审批 / 独立模式仅放行当前应用，不占共享池
+          addExtraSeconds(addedSec);
+          alert(`🎉 放行成功！已增加时长：${verified.label}，主公请继续出战！`);
+        }
         input.value = "";
         hideLock();
       } else {
@@ -297,6 +494,12 @@
     currentChallenge = Math.floor(1000 + Math.random() * 9000);
     const codeEl = document.getElementById("colin-challenge-text");
     if (codeEl) codeEl.textContent = String(currentChallenge);
+    const subEl = document.getElementById("colin-lock-sub-text");
+    if (subEl) {
+      subEl.textContent = isUsingSharedPool()
+        ? `今日家庭共享娱乐额度（${poolQuotaMinutes} 分钟）已用完，请注意休息护眼！`
+        : "主公鞍马劳顿，请注意休息护眼！";
+    }
     mask.style.display = "flex";
   }
 
@@ -319,10 +522,8 @@
       return;
     }
 
-    const used = getTodayUsageSeconds();
-    const allowed = quotaMinutes * 60 + getExtraSeconds();
-
-    if (used >= allowed) {
+    const remaining = getEffectiveRemainingSeconds();
+    if (remaining <= 0) {
       if (!isShowing) showLock();
     } else {
       if (isShowing) hideLock();
@@ -331,24 +532,44 @@
 
   function startHeartbeat() {
     setInterval(() => {
-      // 仅在页面可见且未锁屏时计入使用时间，避免锁屏待机消耗续时额度
+      // 仅在页面可见且未锁屏时计入使用时间
       if (!document.hidden && !isLockVisible()) {
         addUsageSecond();
+        if (isUsingSharedPool()) {
+          setPendingDelta(getPendingDelta() + 1);
+        }
       }
       checkLimit();
     }, 1000);
 
-    // 每 2 分钟尝试从能量晶石同步一次云端配置并立即应用
+    // 每 30 秒与云端共享池双向同步一次（上报增量 + 拉取跨端余量）
+    setInterval(() => {
+      syncSharedPool(0);
+    }, 30000);
+
+    // 每 2 分钟从能量晶石同步一次云端策略配置并立即应用
     setInterval(async () => {
       await syncCloudConfig();
+      await syncSharedPool(0);
       checkLimit();
     }, 120000);
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.hidden) {
+        flushOnBackground();
+      } else {
+        syncSharedPool(0);
+      }
+    });
+    window.addEventListener("pagehide", flushOnBackground);
   }
 
   // 8. 启动
   document.addEventListener("DOMContentLoaded", async () => {
     injectStylesAndUI();
+    loadPoolCache();
     await syncCloudConfig();
+    await syncSharedPool(0);
     checkLimit();
     startHeartbeat();
   });
