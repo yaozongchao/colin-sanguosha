@@ -1,0 +1,14 @@
+.gitignore
+  h_710b3f73d0a3ea 34
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.9",
+  "base_commit_sha": "e83d03130f8d4d1608dde7a5e468776f2bc25c8f",
+  "prompts": {},
+  "humans": {
+    "h_710b3f73d0a3ea": {
+      "author": "yaozongchao1 <yaozongchao1@jd.com>"
+    }
+  }
+}
